@@ -3,6 +3,11 @@
 All notable changes to this module. Newest version first.
 Older packaged zips are kept in `backups/` and are never deleted.
 
+## 1.1.0 — 2026-12-09
+- Player tester: a world setting 'Tester user' lets one named player user connect to the bridge with the role tester
+- MCP server: run_script takes as: gm | tester, bridge_status reports the tester connection; older modules still connect as the GM client
+- Verified on Foundry 14.370
+
 ## 1.0.2 — 2026-09-18
 - MCP server: when the bridge port is busy (a previous Claude Code session still shutting down, or Codex), keep retrying every 3 s and bind as soon as it frees; before, one conflict at startup left the bridge dead for the whole session.
 - bridge_status hint explains that the server retries on its own.

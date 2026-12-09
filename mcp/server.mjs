@@ -5,7 +5,9 @@
  * Speaks MCP (JSON-RPC over stdio, newline-delimited) to Claude Code and hosts a
  * WebSocket server on 127.0.0.1 that the Claude Bridge Foundry module connects
  * to from the GM's browser. Every tool becomes an "eval" request executed in
- * that browser.
+ * that browser. Since 1.1.0 a second browser, logged in as the world's "Tester
+ * user", may connect on the same port with the role "tester"; run_script and
+ * bridge_status take `as: "tester"` to run there with player permissions.
  *
  * Environment:
  *   CLAUDE_BRIDGE_PORT   WebSocket port (default 30311)
@@ -19,7 +21,7 @@ import http from "node:http";
 import crypto from "node:crypto";
 import readline from "node:readline";
 
-const VERSION = "1.0.2";
+const VERSION = "1.1.0";
 const PORT = Number(process.env.CLAUDE_BRIDGE_PORT || 30311);
 const TOKEN = process.env.CLAUDE_BRIDGE_TOKEN || "";
 const DEFAULT_TIMEOUT = 30000;
@@ -204,14 +206,18 @@ function startWsServer(port, onConnection) {
 
 let portBusy = false;        // another bridge server owns the port right now (we keep retrying)
 const LISTEN_RETRY_MS = 3000;
-let foundry = null;          // active WsConnection
-let hello = null;            // info sent by the module
-let connectedAt = null;
+const ROLES = ["gm", "tester"];
+const clients = { gm: null, tester: null };      // role -> active WsConnection
+const hellos = { gm: null, tester: null };       // role -> info sent by the module
+const connectedAt = { gm: null, tester: null };
 let nextId = 1;
-const pending = new Map();   // id -> {resolve, reject, timer}
+const pending = new Map();   // id -> {resolve, reject, timer, role}
 
-function rejectAllPending(reason) {
+const normRole = (r) => (r === "tester" ? "tester" : "gm");
+
+function rejectAllPending(reason, role) {
   for (const [id, p] of pending) {
+    if (role && p.role !== role) continue;
     clearTimeout(p.timer);
     p.reject(new Error(reason));
     pending.delete(id);
@@ -221,6 +227,7 @@ function rejectAllPending(reason) {
 startWsServer(PORT, (conn, req) => {
   log("browser connected from", req.headers.origin ?? "unknown origin");
   let authed = false;
+  let role = null;
 
   conn.onmessage = (text) => {
     let msg;
@@ -234,16 +241,20 @@ startWsServer(PORT, (conn, req) => {
         return;
       }
       authed = true;
-      if (foundry && foundry !== conn) {
-        log("replacing previous Foundry connection");
-        rejectAllPending("Foundry reconnected; request abandoned");
-        foundry.close();
+      // Modules older than 1.1.0 send no role and are always the GM client.
+      role = normRole(msg.role);
+      const previous = clients[role];
+      if (previous && previous !== conn) {
+        log(`replacing previous ${role} connection`);
+        rejectAllPending("Foundry reconnected; request abandoned", role);
+        clients[role] = null;
+        previous.close();
       }
-      foundry = conn;
-      hello = msg;
-      connectedAt = new Date();
-      conn.send(JSON.stringify({ type: "welcome", server: VERSION }));
-      log(`Foundry connected: ${msg.worldTitle} (${msg.system} ${msg.systemVersion}, core ${msg.core}) as ${msg.user}`);
+      clients[role] = conn;
+      hellos[role] = msg;
+      connectedAt[role] = new Date();
+      conn.send(JSON.stringify({ type: "welcome", server: VERSION, role }));
+      log(`Foundry connected [${role}]: ${msg.worldTitle} (${msg.system} ${msg.systemVersion}, core ${msg.core}) as ${msg.user}`);
       return;
     }
 
@@ -257,19 +268,21 @@ startWsServer(PORT, (conn, req) => {
   };
 
   conn.onclose = () => {
-    if (foundry === conn) {
-      log("Foundry disconnected");
-      foundry = null;
-      hello = null;
-      connectedAt = null;
-      rejectAllPending("Foundry disconnected");
+    if (role && clients[role] === conn) {
+      log(`Foundry disconnected [${role}]`);
+      clients[role] = null;
+      hellos[role] = null;
+      connectedAt[role] = null;
+      rejectAllPending("Foundry disconnected", role);
     }
   };
 });
 
-function request(op, params, timeoutMs = DEFAULT_TIMEOUT) {
-  if (!foundry?.open) {
-    return Promise.reject(new Error(notConnectedHint()));
+function request(op, params, timeoutMs = DEFAULT_TIMEOUT, as = "gm") {
+  const role = normRole(as);
+  const conn = clients[role];
+  if (!conn?.open) {
+    return Promise.reject(new Error(notConnectedHint(role)));
   }
   const id = nextId++;
   return new Promise((resolve, reject) => {
@@ -277,12 +290,17 @@ function request(op, params, timeoutMs = DEFAULT_TIMEOUT) {
       pending.delete(id);
       reject(new Error(`Foundry did not answer within ${timeoutMs} ms`));
     }, timeoutMs);
-    pending.set(id, { resolve, reject, timer });
-    foundry.send(JSON.stringify({ id, op, params }));
+    pending.set(id, { resolve, reject, timer, role });
+    conn.send(JSON.stringify({ id, op, params }));
   });
 }
 
-function notConnectedHint() {
+function notConnectedHint(role = "gm") {
+  if (role === "tester" && !portBusy) {
+    return `No tester browser is connected to the Claude Bridge server (ws://localhost:${PORT}). ` +
+      "The module must be 1.1.0 or newer, its world setting 'Tester user' must name a player user, and a browser on this machine " +
+      "must be logged in to the world as that user (the GM logs it in; never type a password). The GM client stays available with as: \"gm\".";
+  }
   if (portBusy) {
     return `Port ${PORT} is already in use by another Claude Bridge server (for example Codex while Claude Code is open, or the reverse). ` +
       "Only one assistant can hold the Foundry connection at a time: close the other assistant or its bridge server. This server retries the port every few seconds and connects on its own once it is free.";
@@ -317,26 +335,36 @@ function render(value, maxChars) {
   return text;
 }
 
-const evalScript = (code, args, timeoutMs) => request("eval", { code, args }, timeoutMs);
+const evalScript = (code, args, timeoutMs, as) => request("eval", { code, args }, timeoutMs, as);
+
+async function describe(role) {
+  if (!clients[role]?.open) return { connected: false };
+  const ping = await request("ping", {}, 10000, role);
+  return { connected: true, since: connectedAt[role]?.toISOString(), ...hellos[role], token: undefined, live: ping };
+}
 
 const TOOLS = [
   {
     name: "bridge_status",
-    description: "Check whether the GM's Foundry browser is connected to this bridge and summarise the world (system, core version, user, scene).",
+    description: "Check whether the GM's Foundry browser is connected to this bridge and summarise the world (system, core version, user, scene). The `tester` field tells whether a player-tester browser is connected too (run_script with as: \"tester\").",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
     async run() {
-      if (!foundry?.open) return { connected: false, hint: notConnectedHint() };
-      const ping = await request("ping", {}, 10000);
-      return { connected: true, since: connectedAt?.toISOString(), ...hello, token: undefined, live: ping };
+      const tester = await describe("tester").catch((err) => ({ connected: false, error: err.message }));
+      const testerInfo = tester.connected
+        ? { connected: true, since: tester.since, user: tester.user, module: tester.module, scene: tester.live?.scene ?? null }
+        : tester;
+      if (!clients.gm?.open) return { connected: false, hint: notConnectedHint("gm"), tester: testerInfo };
+      return { ...(await describe("gm")), tester: testerInfo };
     }
   },
   {
     name: "run_script",
-    description: "Run JavaScript in the GM's Foundry browser with full API access (game, canvas, ui, foundry, CONFIG, CONST, args). The code body runs inside an async function: use `return` to send a value back; `await` is allowed. Documents in the result are converted with toObject() (flags included). Use this to inspect module APIs, edit flags, build skill trees, or do anything Familiar refuses.",
+    description: "Run JavaScript in the GM's Foundry browser with full API access (game, canvas, ui, foundry, CONFIG, CONST, args). The code body runs inside an async function: use `return` to send a value back; `await` is allowed. Documents in the result are converted with toObject() (flags included). Use this to inspect module APIs, edit flags, build skill trees, or do anything Familiar refuses. Pass as: \"tester\" to run the code in the player-tester browser instead (real player permissions; see bridge_status.tester).",
     inputSchema: {
       type: "object",
       properties: {
-        code: { type: "string", description: "JavaScript function body to run in the GM client" },
+        code: { type: "string", description: "JavaScript function body to run in the chosen client" },
+        as: { type: "string", enum: ROLES, description: "Which connected browser runs the code: gm (default) or tester (the world's Tester user, player permissions)" },
         args: { type: "object", description: "Optional plain object exposed to the code as `args`" },
         timeoutMs: { type: "number", description: `Timeout in ms (default ${DEFAULT_TIMEOUT}, max ${MAX_TIMEOUT})` },
         maxChars: { type: "number", description: `Truncate the rendered result to this many characters (default ${DEFAULT_MAX_CHARS}, max ${MAX_MAX_CHARS})` }
@@ -344,8 +372,8 @@ const TOOLS = [
       required: ["code"],
       additionalProperties: false
     },
-    async run({ code, args, timeoutMs }) {
-      return evalScript(code, args ?? {}, clampTimeout(timeoutMs));
+    async run({ code, args, timeoutMs, as }) {
+      return evalScript(code, args ?? {}, clampTimeout(timeoutMs), as);
     }
   },
   {
@@ -517,7 +545,7 @@ async function handleRpc(msg) {
         capabilities: { tools: {} },
         serverInfo: { name: "claude-bridge", version: VERSION },
         instructions:
-          "Claude Bridge runs code in the GM's Foundry browser. Prefer Familiar for ordinary reads and edits; use this bridge for flags, module APIs, script macros and anything Familiar refuses. Check bridge_status if a call reports Foundry is not connected."
+          "Claude Bridge runs code in the GM's Foundry browser. Prefer Familiar for ordinary reads and edits; use this bridge for flags, module APIs, script macros and anything Familiar refuses. Check bridge_status if a call reports Foundry is not connected. run_script with as: \"tester\" runs in a second browser logged in as the world's Tester user, for checks that need real player permissions."
       });
     case "notifications/initialized":
     case "notifications/cancelled":

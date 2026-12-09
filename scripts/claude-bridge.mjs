@@ -5,7 +5,10 @@
  * running on the same machine (ws://localhost:<port>). The server forwards
  * requests from Claude Code; this module runs them in the GM client and replies.
  *
- * Only a GM user ever connects. Disable the setting (or the module) to cut access.
+ * A GM client connects with the role "gm". Since 1.1.0 one named player user (the
+ * "Tester user" setting) may connect too, with the role "tester", so scripts can be
+ * run with real player permissions. Every other player never connects.
+ * Disable the setting (or the module) to cut access.
  */
 
 const MOD = "claude-bridge";
@@ -49,6 +52,15 @@ Hooks.once("init", () => {
     default: "",
     onChange: () => restart()
   });
+  game.settings.register(MOD, "testerUser", {
+    name: "Tester user (optional)",
+    hint: "Name or id of ONE player user that may also connect to the bridge (role \"tester\"), so the assistant can test things with real player permissions. That user's browser must run on the same machine as the MCP server. Leave empty to keep the bridge GM-only.",
+    scope: "world",
+    config: true,
+    type: String,
+    default: "",
+    onChange: () => restart()
+  });
   game.settings.register(MOD, "notify", {
     name: "Show connection notifications",
     scope: "client",
@@ -60,9 +72,9 @@ Hooks.once("init", () => {
 
 Hooks.once("ready", () => {
   const mod = game.modules.get(MOD);
-  mod.api = { connect, disconnect, restart, status, isConnected };
+  mod.api = { connect, disconnect, restart, status, isConnected, role };
   globalThis.claudeBridge = mod.api;
-  if (game.user.isGM) connect();
+  if (role()) connect();
 });
 
 /* -------------------------------------------- */
@@ -74,6 +86,16 @@ function notify(message, level = "info") {
   if (game.settings.get(MOD, "notify")) ui.notifications[level](`Claude Bridge: ${message}`);
 }
 
+/** The role this client may connect with: "gm", "tester" or null (never connects). */
+function role() {
+  const user = game.user;
+  if (!user) return null;
+  if (user.isGM) return "gm";
+  const tester = String(game.settings.get(MOD, "testerUser") ?? "").trim();
+  if (tester && (user.id === tester || user.name.toLowerCase() === tester.toLowerCase())) return "tester";
+  return null;
+}
+
 function isConnected() {
   return socket?.readyState === WebSocket.OPEN;
 }
@@ -81,6 +103,7 @@ function isConnected() {
 function status() {
   return {
     enabled: game.settings.get(MOD, "enabled"),
+    role: role(),
     port: game.settings.get(MOD, "port"),
     connected: isConnected(),
     readyState: socket?.readyState ?? null
@@ -88,7 +111,8 @@ function status() {
 }
 
 function connect() {
-  if (!game.user.isGM) return;
+  const myRole = role();
+  if (!myRole) return;
   if (!game.settings.get(MOD, "enabled")) return;
   if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) return;
   clearTimeout(reconnectTimer);
@@ -108,6 +132,9 @@ function connect() {
     everConnected = true;
     send({
       type: "hello",
+      role: myRole,
+      isGM: game.user.isGM,
+      userId: game.user.id,
       token: game.settings.get(MOD, "token") || null,
       module: game.modules.get(MOD)?.version ?? "?",
       world: game.world.id,
@@ -147,13 +174,13 @@ function disconnect() {
 }
 
 function restart() {
-  if (!game.user?.isGM) return;
+  // Always drop the socket first: a player who was just removed as tester must disconnect.
   disconnect();
-  if (game.settings.get(MOD, "enabled")) setTimeout(connect, 250);
+  if (role() && game.settings.get(MOD, "enabled")) setTimeout(connect, 250);
 }
 
 function scheduleReconnect() {
-  if (stopping || !game.settings.get(MOD, "enabled")) return;
+  if (stopping || !role() || !game.settings.get(MOD, "enabled")) return;
   clearTimeout(reconnectTimer);
   reconnectTimer = setTimeout(connect, backoff);
   backoff = Math.min(backoff * 2, 30000);
@@ -175,13 +202,15 @@ const ops = {
       pong: true,
       world: game.world.id,
       user: game.user.name,
+      role: role(),
+      isGM: game.user.isGM,
       scene: canvas?.scene?.name ?? null,
       paused: game.paused,
       time: Date.now()
     };
   },
 
-  /** Run arbitrary JavaScript in the GM client. `args` is passed through as a plain object. */
+  /** Run arbitrary JavaScript in this client (GM or tester). `args` is passed through as a plain object. */
   async eval({ code, args } = {}) {
     if (typeof code !== "string" || !code.trim()) throw new Error("eval: 'code' must be a non-empty string");
     const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
