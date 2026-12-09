@@ -3,6 +3,10 @@
 All notable changes to this module. Newest version first.
 Older packaged zips are kept in `backups/` and are never deleted.
 
+## 1.1.1 — 2026-12-09
+- Tester user may be a second GM account (e.g. Sub GM): the Tester user setting is checked before the GM check, so that account connects as tester instead of taking over the GM slot
+- Setting hint, README and server hint updated; tests through a GM tester run with GM permissions
+
 ## 1.1.0 — 2026-12-09
 - Player tester: a world setting 'Tester user' lets one named player user connect to the bridge with the role tester
 - MCP server: run_script takes as: gm | tester, bridge_status reports the tester connection; older modules still connect as the GM client

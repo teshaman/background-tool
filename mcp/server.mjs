@@ -21,7 +21,7 @@ import http from "node:http";
 import crypto from "node:crypto";
 import readline from "node:readline";
 
-const VERSION = "1.1.0";
+const VERSION = "1.1.1";
 const PORT = Number(process.env.CLAUDE_BRIDGE_PORT || 30311);
 const TOKEN = process.env.CLAUDE_BRIDGE_TOKEN || "";
 const DEFAULT_TIMEOUT = 30000;
@@ -298,7 +298,7 @@ function request(op, params, timeoutMs = DEFAULT_TIMEOUT, as = "gm") {
 function notConnectedHint(role = "gm") {
   if (role === "tester" && !portBusy) {
     return `No tester browser is connected to the Claude Bridge server (ws://localhost:${PORT}). ` +
-      "The module must be 1.1.0 or newer, its world setting 'Tester user' must name a player user, and a browser on this machine " +
+      "The module must be 1.1.0 or newer, its world setting 'Tester user' must name the user (a player, or since 1.1.1 a second GM account), and a browser on this machine " +
       "must be logged in to the world as that user (the GM logs it in; never type a password). The GM client stays available with as: \"gm\".";
   }
   if (portBusy) {

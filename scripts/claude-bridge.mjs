@@ -5,9 +5,10 @@
  * running on the same machine (ws://localhost:<port>). The server forwards
  * requests from Claude Code; this module runs them in the GM client and replies.
  *
- * A GM client connects with the role "gm". Since 1.1.0 one named player user (the
+ * A GM client connects with the role "gm". Since 1.1.0 one named user (the
  * "Tester user" setting) may connect too, with the role "tester", so scripts can be
- * run with real player permissions. Every other player never connects.
+ * run in a second browser: with real player permissions for a player user, or with
+ * GM permissions for a second GM account (1.1.1). Every other player never connects.
  * Disable the setting (or the module) to cut access.
  */
 
@@ -54,7 +55,7 @@ Hooks.once("init", () => {
   });
   game.settings.register(MOD, "testerUser", {
     name: "Tester user (optional)",
-    hint: "Name or id of ONE player user that may also connect to the bridge (role \"tester\"), so the assistant can test things with real player permissions. That user's browser must run on the same machine as the MCP server. Leave empty to keep the bridge GM-only.",
+    hint: "Name or id of ONE user that may also connect to the bridge (role \"tester\"), so the assistant can test things in a second browser. Use a player user to test with real player permissions; a second GM account works too, but then tests run with GM permissions. That user's browser must run on the same machine as the MCP server. Leave empty to keep the bridge GM-only.",
     scope: "world",
     config: true,
     type: String,
@@ -90,9 +91,11 @@ function notify(message, level = "info") {
 function role() {
   const user = game.user;
   if (!user) return null;
-  if (user.isGM) return "gm";
+  // The tester setting wins over the GM check, so a second GM account (e.g. "Sub GM")
+  // named there connects as "tester" instead of fighting the main GM for the gm slot.
   const tester = String(game.settings.get(MOD, "testerUser") ?? "").trim();
   if (tester && (user.id === tester || user.name.toLowerCase() === tester.toLowerCase())) return "tester";
+  if (user.isGM) return "gm";
   return null;
 }
 

@@ -72,6 +72,11 @@ of the GM's. Without `as` everything still runs in the GM client. Only the one n
 connect; every other player's client never opens the socket. Clear the setting to end it: the
 tester's browser disconnects at once.
 
+Since 1.1.1 the tester may also be a second GM account (for example `Sub GM`): named in **Tester
+user**, it connects as `tester` instead of taking over the GM slot. Tests then run with GM
+permissions, so use a player user when the point is to check what players can do. Two GM accounts
+with neither named as tester still compete for the single GM slot; keep only one logged in.
+
 Both the module and the MCP server must be 1.1.0 (restart the assistant after updating so it loads
 the new `mcp/server.mjs`). An older module keeps working with the new server as the GM client.
 
