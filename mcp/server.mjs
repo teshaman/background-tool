@@ -11,7 +11,15 @@
  *
  * Environment:
  *   CLAUDE_BRIDGE_PORT   WebSocket port (default 30311)
- *   CLAUDE_BRIDGE_TOKEN  optional shared secret; the module setting must match
+ *   CLAUDE_BRIDGE_TOKEN    shared secret; the module's Shared token setting must match. Optional, but
+ *                          without it any allowed page (see below) can take the Foundry slot.
+ *   CLAUDE_BRIDGE_ORIGINS  extra page origins that may connect, comma separated
+ *                          (e.g. "https://my-game.example.com,http://my-host:30000"); "*" allows any.
+ *   CLAUDE_BRIDGE_CONFIG   path of a JSON file { "origins": [...] } with more of them
+ *                          (default: .claude-bridge.json in your home folder).
+ *
+ * Only browser pages served from this machine (localhost), from *.forge-vtt.com, or from an origin
+ * listed above may connect, so no other website open in the browser can reach the bridge.
  *
  * Register with Claude Code:
  *   claude mcp add -s user claude-bridge -- node "<path to this file>"
@@ -20,6 +28,9 @@
 import http from "node:http";
 import crypto from "node:crypto";
 import readline from "node:readline";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
 const VERSION = "1.1.1";
 const PORT = Number(process.env.CLAUDE_BRIDGE_PORT || 30311);
@@ -28,8 +39,36 @@ const DEFAULT_TIMEOUT = 30000;
 const MAX_TIMEOUT = 300000;
 const DEFAULT_MAX_CHARS = 60000;
 const MAX_MAX_CHARS = 400000;
+const MAX_MESSAGE_BYTES = 64 * 1024 * 1024;   // one message from the browser; larger ones drop the connection
 
 const log = (...args) => console.error("[claude-bridge]", ...args);
+
+/* ============================================================================ */
+/*  Which pages may connect                                                     */
+/* ============================================================================ */
+
+const normOrigin = (o) => String(o ?? "").trim().toLowerCase().replace(/\/+$/, "");
+const CONFIG_PATH = process.env.CLAUDE_BRIDGE_CONFIG || path.join(os.homedir(), ".claude-bridge.json");
+const extraOrigins = new Set();
+for (const o of String(process.env.CLAUDE_BRIDGE_ORIGINS ?? "").split(",")) if (o.trim()) extraOrigins.add(normOrigin(o));
+try {
+  const file = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf8"));
+  for (const o of Array.isArray(file?.origins) ? file.origins : []) if (String(o).trim()) extraOrigins.add(normOrigin(o));
+} catch (err) {
+  if (err.code !== "ENOENT") log(`could not read ${CONFIG_PATH}: ${err.message}`);
+}
+const ANY_ORIGIN = extraOrigins.has("*");
+const refusedOrigins = new Set();   // origins turned away, reported once each
+
+function originAllowed(origin) {
+  if (ANY_ORIGIN) return true;
+  if (!origin) return false;
+  if (extraOrigins.has(origin)) return true;
+  let url;
+  try { url = new URL(origin); } catch (_) { return false; }
+  if (["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) return true;
+  return url.protocol === "https:" && url.hostname.endsWith(".forge-vtt.com");
+}
 
 /* ============================================================================ */
 /*  Minimal RFC 6455 WebSocket server                                           */
@@ -41,7 +80,11 @@ class WsConnection {
   constructor(socket) {
     this.socket = socket;
     this.buffer = Buffer.alloc(0);
+    this.chunks = [];        // data received since the last concat
+    this.chunkBytes = 0;
+    this.need = 0;           // bytes the next frame needs before it can be read (0 = unknown)
     this.fragments = [];
+    this.fragmentBytes = 0;
     this.fragmentOpcode = 0;
     this.open = true;
     this.onmessage = null;
@@ -59,7 +102,14 @@ class WsConnection {
   }
 
   _onData(chunk) {
-    this.buffer = Buffer.concat([this.buffer, chunk]);
+    // Large results arrive in many chunks: join them once the whole frame is here, not on every chunk.
+    this.chunks.push(chunk);
+    this.chunkBytes += chunk.length;
+    if (this.buffer.length + this.chunkBytes < this.need) return;
+    this.buffer = Buffer.concat([this.buffer, ...this.chunks]);
+    this.chunks = [];
+    this.chunkBytes = 0;
+    this.need = 0;
     while (this.open) {
       const frame = this._readFrame();
       if (!frame) break;
@@ -84,13 +134,18 @@ class WsConnection {
       len = Number(buf.readBigUInt64BE(2));
       offset = 10;
     }
+    if (len > MAX_MESSAGE_BYTES) {
+      log(`dropping the connection: a ${len}-byte frame is over the ${MAX_MESSAGE_BYTES}-byte limit`);
+      this._close();
+      return null;
+    }
     let mask = null;
     if (masked) {
       if (buf.length < offset + 4) return null;
       mask = buf.subarray(offset, offset + 4);
       offset += 4;
     }
-    if (buf.length < offset + len) return null;
+    if (buf.length < offset + len) { this.need = offset + len; return null; }
     const payload = Buffer.from(buf.subarray(offset, offset + len));
     if (mask) for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i & 3];
     this.buffer = buf.subarray(offset + len);
@@ -101,12 +156,18 @@ class WsConnection {
     switch (opcode) {
       case 0x0: // continuation
         this.fragments.push(payload);
+        this.fragmentBytes += payload.length;
+        if (this.fragmentBytes > MAX_MESSAGE_BYTES) {
+          log(`dropping the connection: a fragmented message is over the ${MAX_MESSAGE_BYTES}-byte limit`);
+          this._close();
+          break;
+        }
         if (fin) this._deliver(this.fragmentOpcode, Buffer.concat(this.fragments));
         break;
       case 0x1: // text
       case 0x2: // binary
         if (fin) this._deliver(opcode, payload);
-        else { this.fragments = [payload]; this.fragmentOpcode = opcode; }
+        else { this.fragments = [payload]; this.fragmentBytes = payload.length; this.fragmentOpcode = opcode; }
         break;
       case 0x8: // close
         this._sendFrame(0x8, payload.subarray(0, 2));
@@ -125,6 +186,7 @@ class WsConnection {
 
   _deliver(opcode, payload) {
     this.fragments = [];
+    this.fragmentBytes = 0;
     this.onmessage?.(payload.toString("utf8"));
   }
 
@@ -168,6 +230,15 @@ function startWsServer(port, onConnection) {
     if (req.headers.upgrade?.toLowerCase() !== "websocket" || !key) {
       socket.write("HTTP/1.1 400 Bad Request\r\n\r\n");
       socket.destroy();
+      return;
+    }
+    const origin = normOrigin(req.headers.origin);
+    if (!originAllowed(origin)) {
+      if (!refusedOrigins.has(origin) && refusedOrigins.size < 20) {
+        refusedOrigins.add(origin);
+        log(`refused a connection from origin ${origin.slice(0, 120) || "(none)"}. If that is the Foundry address, add it to "origins" in ${CONFIG_PATH} (or CLAUDE_BRIDGE_ORIGINS) and restart this server.`);
+      }
+      socket.end("HTTP/1.1 403 Forbidden\r\n\r\n");
       return;
     }
     const accept = crypto.createHash("sha1").update(key + WS_GUID).digest("base64");
@@ -236,7 +307,7 @@ startWsServer(PORT, (conn, req) => {
     if (!authed) {
       if (msg.type !== "hello") return;
       if (TOKEN && msg.token !== TOKEN) {
-        conn.send(JSON.stringify({ type: "error", message: "token mismatch — check the module's Shared token setting" }));
+        conn.send(JSON.stringify({ type: "error", code: "auth", message: "token mismatch — check the module's Shared token setting" }));
         conn.close();
         return;
       }
@@ -263,7 +334,7 @@ startWsServer(PORT, (conn, req) => {
     if (!p) return;
     clearTimeout(p.timer);
     pending.delete(msg.id);
-    if (msg.ok) p.resolve(msg.result);
+    if (msg.ok) p.resolve(msg.truncated ? new Truncated(String(msg.text ?? ""), Number(msg.fullLength) || 0) : msg.result);
     else p.reject(Object.assign(new Error(msg.error ?? "unknown error"), { stack: msg.stack }));
   };
 
@@ -278,7 +349,7 @@ startWsServer(PORT, (conn, req) => {
   };
 });
 
-function request(op, params, timeoutMs = DEFAULT_TIMEOUT, as = "gm") {
+function request(op, params, timeoutMs = DEFAULT_TIMEOUT, as = "gm", maxChars) {
   const role = normRole(as);
   const conn = clients[role];
   if (!conn?.open) {
@@ -288,18 +359,25 @@ function request(op, params, timeoutMs = DEFAULT_TIMEOUT, as = "gm") {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       pending.delete(id);
-      reject(new Error(`Foundry did not answer within ${timeoutMs} ms`));
+      // The script cannot be stopped from here; tell the module so it aborts `signal` and drops the late result.
+      if (conn.open) conn.send(JSON.stringify({ type: "cancel", id }));
+      reject(new Error(`Foundry did not answer within ${timeoutMs} ms. The script may still be running in the browser (its \`signal\` was aborted).`));
     }, timeoutMs);
     pending.set(id, { resolve, reject, timer, role });
-    conn.send(JSON.stringify({ id, op, params }));
+    conn.send(JSON.stringify({ id, op, params, maxChars }));
   });
+}
+
+function refusedHint() {
+  if (!refusedOrigins.size) return "";
+  return ` A page at ${[...refusedOrigins].map((o) => o || "(no origin)").join(", ")} tried to connect and was refused: if that is the Foundry address, add it to "origins" in ${CONFIG_PATH} (JSON: {"origins": ["https://..."]}) and restart the assistant.`;
 }
 
 function notConnectedHint(role = "gm") {
   if (role === "tester" && !portBusy) {
     return `No tester browser is connected to the Claude Bridge server (ws://localhost:${PORT}). ` +
       "The module must be 1.1.0 or newer, its world setting 'Tester user' must name the user (a player, or since 1.1.1 a second GM account), and a browser on this machine " +
-      "must be logged in to the world as that user (the GM logs it in; never type a password). The GM client stays available with as: \"gm\".";
+      "must be logged in to the world as that user (the GM logs it in; never type a password). The GM client stays available with as: \"gm\"." + refusedHint();
   }
   if (portBusy) {
     return `Port ${PORT} is already in use by another Claude Bridge server (for example Codex while Claude Code is open, or the reverse). ` +
@@ -307,7 +385,7 @@ function notConnectedHint(role = "gm") {
   }
   return `Foundry is not connected to the Claude Bridge server (ws://localhost:${PORT}). ` +
     "In Foundry, log in as GM, open Configure Settings → Claude Bridge, enable the bridge and check the port. " +
-    "The module reconnects on its own. The GM browser must run on this machine.";
+    "The module reconnects on its own. The GM browser must run on this machine." + refusedHint();
 }
 
 /* ============================================================================ */
@@ -327,6 +405,9 @@ function clampChars(v) {
 }
 
 function render(value, maxChars) {
+  if (value instanceof Truncated) {
+    return value.text.slice(0, maxChars) + `\n…[truncated at ${Math.min(maxChars, value.text.length)} of ${value.fullLength} chars (compact JSON); pass maxChars up to ${MAX_MAX_CHARS} or narrow the query]`;
+  }
   let text = value === undefined ? "undefined" : JSON.stringify(value, null, 2);
   if (text === undefined) text = String(value);
   if (text.length > maxChars) {
@@ -335,7 +416,12 @@ function render(value, maxChars) {
   return text;
 }
 
-const evalScript = (code, args, timeoutMs, as) => request("eval", { code, args }, timeoutMs, as);
+/** A result the module cut short in the browser (module 1.2.0+), so a huge value never crosses the socket. */
+class Truncated {
+  constructor(text, fullLength) { this.text = text; this.fullLength = fullLength; }
+}
+
+const evalScript = (code, args, timeoutMs, as, maxChars) => request("eval", { code, args }, timeoutMs, as, maxChars);
 
 async function describe(role) {
   if (!clients[role]?.open) return { connected: false };
@@ -359,7 +445,7 @@ const TOOLS = [
   },
   {
     name: "run_script",
-    description: "Run JavaScript in the GM's Foundry browser with full API access (game, canvas, ui, foundry, CONFIG, CONST, args). The code body runs inside an async function: use `return` to send a value back; `await` is allowed. Documents in the result are converted with toObject() (flags included). Use this to inspect module APIs, edit flags, build skill trees, or do anything Familiar refuses. Pass as: \"tester\" to run the code in the player-tester browser instead (real player permissions; see bridge_status.tester).",
+    description: "Run JavaScript in the GM's Foundry browser with full API access (game, canvas, ui, foundry, CONFIG, CONST, args). The code body runs inside an async function: use `return` to send a value back; `await` is allowed. A script that outlives timeoutMs keeps running in the browser; `signal` (an AbortSignal) is aborted then, so long loops should check `signal.aborted`. Documents in the result are converted with toObject() (flags included). Use this to inspect module APIs, edit flags, build skill trees, or do anything Familiar refuses. Pass as: \"tester\" to run the code in the player-tester browser instead (real player permissions; see bridge_status.tester).",
     inputSchema: {
       type: "object",
       properties: {
@@ -372,8 +458,8 @@ const TOOLS = [
       required: ["code"],
       additionalProperties: false
     },
-    async run({ code, args, timeoutMs, as }) {
-      return evalScript(code, args ?? {}, clampTimeout(timeoutMs), as);
+    async run({ code, args, timeoutMs, as }, maxChars) {
+      return evalScript(code, args ?? {}, clampTimeout(timeoutMs), as, maxChars);
     }
   },
   {
@@ -388,10 +474,10 @@ const TOOLS = [
       required: ["uuid"],
       additionalProperties: false
     },
-    async run({ uuid }) {
+    async run({ uuid }, maxChars) {
       return evalScript(
         "const d = await fromUuid(args.uuid); if (!d) throw new Error(`No document for ${args.uuid}`); return d.toObject();",
-        { uuid }
+        { uuid }, undefined, undefined, maxChars
       );
     }
   },
@@ -510,7 +596,7 @@ async function callTool(name, input = {}) {
   if (!tool) return { content: [{ type: "text", text: `Unknown tool ${name}` }], isError: true };
   const maxChars = clampChars(input.maxChars);
   try {
-    const result = await tool.run(input);
+    const result = await tool.run(input, maxChars);
     return { content: [{ type: "text", text: render(result, maxChars) }] };
   } catch (err) {
     const text = `${err.message}${err.stack && !err.message.includes(err.stack) ? `\n${String(err.stack).slice(0, 2000)}` : ""}`;
@@ -585,3 +671,7 @@ rl.on("close", () => {
 });
 
 log(`Claude Bridge MCP server ${VERSION} ready${TOKEN ? " (token required)" : ""}`);
+if (!TOKEN) {
+  log("WARNING: CLAUDE_BRIDGE_TOKEN is not set. Any page from an allowed origin (this machine, *.forge-vtt.com, the configured origins) can connect as the GM browser. Set CLAUDE_BRIDGE_TOKEN and the module's Shared token setting to the same secret.");
+}
+if (ANY_ORIGIN) log("WARNING: origins include \"*\": pages from ANY website may connect.");

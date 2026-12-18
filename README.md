@@ -43,10 +43,26 @@ args = ['C:\Users\alexg\Documents\Foundry\Pillars of palor\claude-bridge\mcp\ser
 
 Only one assistant can hold the bridge at a time: the server binds port 30311 and the Foundry module connects to one port. If Claude Code and Codex are both open, the second server reports the port as busy and its tools explain that; close one of them or give it a different port (`CLAUDE_BRIDGE_PORT` plus the module's port setting). Since 1.0.2 the waiting server retries the port every few seconds and takes it over as soon as the other one exits, so a Claude Code restart no longer leaves the bridge dead for the session.
 
-## Optional shared token
+## Shared token (recommended)
 
 Start the server with `CLAUDE_BRIDGE_TOKEN=<secret>` (add `-e CLAUDE_BRIDGE_TOKEN=<secret>` to the
-`claude mcp add` command) and enter the same value in the module's **Shared token** setting.
+`claude mcp add` command) and enter the same value in the module's **Shared token** setting. The
+setting is stored per browser, so players cannot read it: enter it in the GM browser and, if used, in
+the tester browser. Without a token the server prints a warning at start. After a refused token the
+module stops retrying until a bridge setting changes.
+
+## Which pages may connect
+
+The server accepts a WebSocket only from a page whose origin is this machine (`localhost`,
+`127.0.0.1`), a `https://*.forge-vtt.com` address, or an origin you list yourself, so another website
+open in the same browser cannot take over the bridge. For a Foundry served from any other address,
+list its origin (scheme, host and port, no path) in either place and restart the assistant:
+
+- environment variable `CLAUDE_BRIDGE_ORIGINS`, comma separated;
+- a JSON file `.claude-bridge.json` in your home folder (or the path in `CLAUDE_BRIDGE_CONFIG`):
+  `{ "origins": ["http://my-host:30000"] }`.
+
+A refused page is named in the server log and in the "not connected" error of the tools.
 
 ## Tools
 

@@ -20,6 +20,8 @@ let reconnectTimer = null;
 let backoff = 2000;
 let everConnected = false;
 let stopping = false;
+let authFailed = false;            // the server refused the token: no retry until a setting changes
+const running = new Map();         // request id -> AbortController of a script still running
 
 /* -------------------------------------------- */
 /*  Settings                                    */
@@ -46,8 +48,8 @@ Hooks.once("init", () => {
   });
   game.settings.register(MOD, "token", {
     name: "Shared token (optional)",
-    hint: "If the MCP server was started with CLAUDE_BRIDGE_TOKEN set, enter the same value here.",
-    scope: "world",
+    hint: "If the MCP server was started with CLAUDE_BRIDGE_TOKEN set, enter the same value here. Stored in this browser only, so players cannot read it; enter it again in every browser that connects (GM and tester).",
+    scope: "client",
     config: true,
     type: String,
     default: "",
@@ -122,15 +124,17 @@ function connect() {
   stopping = false;
 
   const url = `ws://localhost:${game.settings.get(MOD, "port")}`;
+  let ws;
   try {
-    socket = new WebSocket(url);
+    ws = socket = new WebSocket(url);
   } catch (err) {
     console.warn(LOG, "could not open socket", err);
     scheduleReconnect();
     return;
   }
 
-  socket.addEventListener("open", () => {
+  ws.addEventListener("open", () => {
+    if (socket !== ws) return;
     backoff = 2000;
     everConnected = true;
     send({
@@ -150,18 +154,25 @@ function connect() {
     notify(`connected to ${url}`);
   });
 
-  socket.addEventListener("message", (event) => handleMessage(event.data));
+  ws.addEventListener("message", (event) => { if (socket === ws) handleMessage(event.data); });
 
-  socket.addEventListener("close", () => {
+  ws.addEventListener("close", () => {
+    // A socket that restart() already replaced must not wipe its successor.
+    if (socket !== ws) return;
     const wasOpen = everConnected;
     socket = null;
+    abortRunning();
     if (stopping) return;
-    if (wasOpen) notify("disconnected — will retry", "warn");
     everConnected = false;
+    if (authFailed) {
+      notify("not retrying until the Shared token (or another bridge setting) changes", "warn");
+      return;
+    }
+    if (wasOpen) notify("disconnected — will retry", "warn");
     scheduleReconnect();
   });
 
-  socket.addEventListener("error", () => {
+  ws.addEventListener("error", () => {
     /* the close event follows and handles reconnection */
   });
 }
@@ -174,16 +185,23 @@ function disconnect() {
   }
   socket = null;
   everConnected = false;
+  abortRunning();
+}
+
+function abortRunning() {
+  for (const controller of running.values()) controller.abort();
+  running.clear();
 }
 
 function restart() {
   // Always drop the socket first: a player who was just removed as tester must disconnect.
   disconnect();
+  authFailed = false;
   if (role() && game.settings.get(MOD, "enabled")) setTimeout(connect, 250);
 }
 
 function scheduleReconnect() {
-  if (stopping || !role() || !game.settings.get(MOD, "enabled")) return;
+  if (stopping || authFailed || !role() || !game.settings.get(MOD, "enabled")) return;
   clearTimeout(reconnectTimer);
   reconnectTimer = setTimeout(connect, backoff);
   backoff = Math.min(backoff * 2, 30000);
@@ -213,12 +231,15 @@ const ops = {
     };
   },
 
-  /** Run arbitrary JavaScript in this client (GM or tester). `args` is passed through as a plain object. */
-  async eval({ code, args } = {}) {
+  /**
+   * Run arbitrary JavaScript in this client (GM or tester). `args` is passed through as a plain object;
+   * `signal` is an AbortSignal that fires when the server gave up waiting (timeout) or the bridge closed.
+   */
+  async eval({ code, args } = {}, signal) {
     if (typeof code !== "string" || !code.trim()) throw new Error("eval: 'code' must be a non-empty string");
     const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-    const fn = new AsyncFunction("game", "canvas", "ui", "foundry", "CONFIG", "CONST", "args", code);
-    return fn(game, canvas, ui, foundry, CONFIG, CONST, args ?? {});
+    const fn = new AsyncFunction("game", "canvas", "ui", "foundry", "CONFIG", "CONST", "args", "signal", code);
+    return fn(game, canvas, ui, foundry, CONFIG, CONST, args ?? {}, signal);
   }
 };
 
@@ -236,19 +257,39 @@ async function handleMessage(raw) {
     return;
   }
   if (msg.type === "error") {
+    // A refused token stays refused: stop reconnecting (and toasting) until restart() runs on a setting change.
+    if (msg.code === "auth" || /token/i.test(String(msg.message ?? ""))) authFailed = true;
     notify(msg.message ?? "server error", "error");
+    return;
+  }
+  if (msg.type === "cancel") {
+    running.get(msg.id)?.abort();
+    running.delete(msg.id);
     return;
   }
   if (msg.id === undefined || !msg.op) return;
 
   const started = Date.now();
+  const controller = new AbortController();
+  running.set(msg.id, controller);
   try {
     const op = ops[msg.op];
     if (!op) throw new Error(`Unknown op '${msg.op}'`);
-    const result = await op(msg.params ?? {});
+    const result = await op(msg.params ?? {}, controller.signal);
+    if (controller.signal.aborted) return;   // the server stopped waiting; do not ship the result
     const plain = toPlain(result);
+    // The server only shows `maxChars` characters: cut an oversized result here, not after sending all of it.
+    const limit = Number(msg.maxChars);
+    if (Number.isFinite(limit) && limit > 0) {
+      const text = JSON.stringify(plain) ?? "null";
+      if (text.length > limit) {
+        send({ id: msg.id, ok: true, truncated: true, text: text.slice(0, limit), fullLength: text.length, ms: Date.now() - started });
+        return;
+      }
+    }
     send({ id: msg.id, ok: true, result: plain, ms: Date.now() - started });
   } catch (err) {
+    if (controller.signal.aborted) return;
     console.error(LOG, `op ${msg.op} failed`, err);
     send({
       id: msg.id,
@@ -257,6 +298,8 @@ async function handleMessage(raw) {
       stack: String(err?.stack ?? "").slice(0, 4000),
       ms: Date.now() - started
     });
+  } finally {
+    running.delete(msg.id);
   }
 }
 
